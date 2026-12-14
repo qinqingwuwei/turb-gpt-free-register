@@ -151,12 +151,14 @@ def _async_raise(thread_id: int, exc_type: type[BaseException]) -> bool:
     return True
 
 
-def request_stop(email: str) -> dict:
+def request_stop(email: str, reservation: str | None = None) -> dict:
     """请求停止单个 Codex 补跑。运行中会注入停止异常；排队中会在启动前退出。"""
     key = (email or "").strip().lower()
     if not key:
         return {"ok": False, "error": "email 为空", "status": 400}
     with _RETRYING_LOCK:
+        if reservation is not None and _RESERVATIONS.get(key) != reservation:
+            return {"ok": False, "message": "任务占位已变更", "status": 409}
         thread_id = _RUNNING_THREADS.get(key)
         _STOP_REQUESTED.add(key)
         # 运行中的占位保留到 finally；排队中的任务立即使旧标识失效。
@@ -203,6 +205,12 @@ def run_worker(
         check_stop_requested(email)
 
         from core.codex_oauth import run_codex_oauth
+
+        # 批量排队后也可能刚被其他任务标记，执行前再检查一次。
+        if batch_label and (db.get_account_by_email(email) or {}).get("codex_batch_excluded"):
+            result = {"status": "skipped", "ok": False, "message": "账号已标记排除 Codex 批次，请先手动清除标记"}
+            _write_status(email, reservation, "skipped", result["message"])
+            return result
 
         path = Path(target_log_path) if target_log_path else log_path(email)
         path.parent.mkdir(parents=True, exist_ok=True)

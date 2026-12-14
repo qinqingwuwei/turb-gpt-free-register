@@ -20,6 +20,7 @@
 """
 import json
 import logging
+import re
 import math
 import threading
 import time
@@ -338,6 +339,35 @@ def _post_l_json(http: CurlSession, path: str, payload: dict) -> dict:
     return data
 
 
+def _h_max_price(value) -> str:
+    """匹配 H 服务的 ASCII 数字和 32 字符限制，不使用浮点数舍入限价。"""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return ""
+    error = "H 最高接受价格格式无效（元）：须为非负数字，输入和展开后最多 32 个字符"
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?", text) if len(text) <= 32 else None
+    if match is None:
+        raise SmsProviderError(error)
+    mantissa, exponent = match.group(1), match.group(2) or "0"
+    digits = mantissa.replace(".", "")
+    if not any(char != "0" for char in digits):
+        return ""
+    point = len(mantissa.partition(".")[0]) + int(exponent)
+    if abs(point) > 64:
+        raise SmsProviderError(error)
+    decimal = ("0." + "0" * -point + digits if point <= 0 else
+               digits + "0" * (point - len(digits)) if point >= len(digits) else
+               digits[:point] + "." + digits[point:])
+    if "." in decimal:
+        decimal = decimal.rstrip("0").rstrip(".")
+    decimal = decimal.lstrip("0")
+    if decimal.startswith("."):
+        decimal = "0" + decimal
+    if len(decimal) > 32:
+        raise SmsProviderError(error)
+    return text
+
+
 def _h_url(path: str) -> str:
     base = str(getattr(_cfg, "H_API_BASE", "") or "").strip()
     if not base:
@@ -598,23 +628,25 @@ def acquire_number(
             # H_API 使用 projectId + country；统一复用 SMS_SERVICE / SMS_COUNTRY，
             # 避免接码平台之间出现重复的“服务/国家”配置。
             project_id = str(service or _cfg.SMS_SERVICE).strip()
-            h_country = str(country or _cfg.SMS_COUNTRY).strip()
+            h_country = str((_cfg.SMS_COUNTRY if country is None else country) or "").strip()
             if not project_id:
                 raise SmsProviderError("H projectId 不能为空：请填写 SMS_SERVICE")
-            if not h_country:
-                raise SmsProviderError("H country 不能为空：请填写 SMS_COUNTRY")
             payload = {
                 "projectId": project_id,
                 "country": h_country,
             }
+            max_price = _h_max_price(_cfg.SMS_MAX_PRICE)
+            if max_price:
+                payload["maxPrice"] = max_price
             mode = _h_phone_acquire_mode()
             api_path = "/api/admin/h/take-phone" if mode == "new" else "/api/admin/h/take-reusable-phone"
             data = _post_h_json(http, api_path, payload)
             item = data.get("item") or {}
             activation_id = str(item.get("id") or "").strip()
             raw_phone = str(item.get("phone") or "")
-            raw_prefix = str(getattr(_cfg, "H_PHONE_PREFIX", "") or "")
-            phone = _normalize_h_phone(raw_phone)
+            raw_prefix = str(getattr(_cfg, "H_PHONE_PREFIX", "") or "") if h_country else ""
+            # 随机国家返回完整国际号码，不能拼接另一个固定国家的前缀。
+            phone = _normalize_h_phone(raw_phone) if h_country else _normalize_phone_digits(raw_phone)
             if raw_phone.strip() != phone or raw_prefix.strip():
                 logger.info(
                     f"[SMS:H] 号码规范化：raw_phone={raw_phone!r}, "
@@ -681,7 +713,7 @@ def wait_for_sms_code(
     from core.task_control import sleep as _task_sleep
     own_http = http is None
     http = http or _http()
-    started = time.time()
+    started = time.monotonic()
     deadline = started + (max_wait or _cfg.SMS_CODE_WAIT)
     interval = poll_interval or _cfg.SMS_POLL_INTERVAL
     try:
@@ -689,19 +721,19 @@ def wait_for_sms_code(
         total_wait = max_wait or _cfg.SMS_CODE_WAIT
         logger.info(f"[SMS] 等待短信验证码 activation_id={activation_id}，最长 {total_wait}s...")
         round_no = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 from core.registration_service import check_stop_requested
                 check_stop_requested()
             except ImportError:
                 pass
             if on_poll is not None:
-                on_poll(max(0.0, time.time() - started))
-                if time.time() >= deadline:
+                on_poll(max(0.0, time.monotonic() - started))
+                if time.monotonic() >= deadline:
                     break
             round_no += 1
-            elapsed = max(0, int(total_wait - max(0, deadline - time.time())))
-            remaining_before = max(0, int(deadline - time.time()))
+            elapsed = max(0, int(total_wait - max(0, deadline - time.monotonic())))
+            remaining_before = max(0, int(deadline - time.monotonic()))
             logger.info(
                 f"[SMS] 第 {round_no} 轮获取验证码 activation_id={activation_id}，"
                 f"已等 {elapsed}s，剩余约 {remaining_before}s"
@@ -714,7 +746,7 @@ def wait_for_sms_code(
                 if code and code not in (exclude_codes or ()):
                     logger.info(f"[SMS:L] 第 {round_no} 轮收到验证码：{code}")
                     return code
-                remaining = max(0, int(deadline - time.time()))
+                remaining = max(0, int(deadline - time.monotonic()))
                 logger.info(
                     f"[SMS:L] 第 {round_no} 轮未收到验证码，状态={status or raw or 'WAIT'}，"
                     f"{interval}s 后重试（剩余 {remaining}s）"
@@ -730,7 +762,7 @@ def wait_for_sms_code(
                 if code and code not in (exclude_codes or ()):
                     logger.info(f"[SMS:H] 第 {round_no} 轮收到验证码：{code}")
                     return code
-                remaining = max(0, int(deadline - time.time()))
+                remaining = max(0, int(deadline - time.monotonic()))
                 logger.info(
                     f"[SMS:H] 第 {round_no} 轮未收到验证码，状态={status or raw or 'WAIT'}，"
                     f"{interval}s 后重试（剩余 {remaining}s）"
@@ -773,7 +805,7 @@ def wait_for_sms_code(
             if text == "STATUS_CANCEL":
                 raise SmsProviderError("激活已被取消（STATUS_CANCEL）")
             # STATUS_WAIT_CODE / STATUS_WAIT_RETRY:* / STATUS_WAIT_RESEND → 继续等
-            remaining = max(0, int(deadline - time.time()))
+            remaining = max(0, int(deadline - time.monotonic()))
             logger.info(f"[SMS] 第 {round_no} 轮未收到验证码，状态={text}，{interval}s 后重试（剩余 {remaining}s）")
             _task_sleep(interval)
 
